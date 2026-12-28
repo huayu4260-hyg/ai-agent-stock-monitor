@@ -6,9 +6,34 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
+import requests
 
 logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
+
+# 东方财富 push2 被限流/超时时的备用 AI Agent / 智能体核心成分股池
+CORE_AI_AGENT_POOL: List[Tuple[str, str]] = [
+    ("002230", "科大讯飞"),
+    ("688111", "金山办公"),
+    ("300033", "同花顺"),
+    ("300418", "昆仑万维"),
+    ("601360", "三六零"),
+    ("000977", "浪潮信息"),
+    ("600588", "用友网络"),
+    ("300624", "万兴科技"),
+    ("300496", "中科创达"),
+    ("002415", "海康威视"),
+    ("002261", "拓维信息"),
+    ("688041", "海光信息"),
+    ("000034", "神州数码"),
+    ("300059", "东方财富"),
+    ("002065", "东华软件"),
+    ("300253", "卫宁健康"),
+    ("300674", "宇信科技"),
+    ("300339", "润和软件"),
+    ("603019", "中科曙光"),
+    ("300474", "景嘉微"),
+]
 
 
 def now_cst() -> datetime:
@@ -21,7 +46,8 @@ def is_a_share_trading_day(target_date: Optional[str] = None) -> bool:
 
     date_str = target_date or now_cst().strftime("%Y-%m-%d")
     try:
-        trade_df = ak.tool_trade_date_hist_sina()
+        fn = getattr(ak, "calendar_trade_date_hist_sina", None) or ak.tool_trade_date_hist_sina
+        trade_df = fn()
         trade_dates = set(pd.to_datetime(trade_df["trade_date"]).dt.strftime("%Y-%m-%d"))
         return date_str in trade_dates
     except Exception as exc:
@@ -61,28 +87,84 @@ def resolve_concept_board_name(keywords: List[str]) -> str:
     raise ValueError(f"未在东方财富概念板块中匹配到关键词 {keywords}")
 
 
+def _code_to_tencent_symbol(code: str) -> str:
+    c = str(code).zfill(6)
+    return f"sh{c}" if c.startswith(("6", "9")) else f"sz{c}"
+
+
+def fetch_tencent_fallback_constituents() -> Tuple[str, pd.DataFrame]:
+    """备用数据源：使用腾讯财经实时行情接口抓取核心 AI智能体 股票池。"""
+    symbols = ",".join(_code_to_tencent_symbol(c) for c, _ in CORE_AI_AGENT_POOL)
+    url = f"https://qt.gtimg.cn/q={symbols}"
+    resp = requests.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    resp.encoding = "gbk"
+
+    rows = []
+    name_fallback = dict(CORE_AI_AGENT_POOL)
+    for line in resp.text.strip().split(";"):
+        line = line.strip()
+        if not line or '="' not in line:
+            continue
+        payload = line.split('="', 1)[1].rstrip('"')
+        parts = payload.split("~")
+        if len(parts) < 38:
+            continue
+        code = parts[2].zfill(6)
+        name = parts[1] or name_fallback.get(code, code)
+        price = _safe_float(parts[3])
+        pct_chg = _safe_float(parts[32])
+        turnover_yuan = _safe_float(parts[37]) * 10000.0  # 腾讯字段[37]单位为万元
+        rows.append(
+            {
+                "code": code,
+                "name": name,
+                "price": price,
+                "pct_chg": pct_chg,
+                "turnover": turnover_yuan,
+                "net_inflow": 0.0,
+                "news_count": 0,
+                "top_news_title": "查看个股实时新闻与资金流",
+                "top_news_url": f"https://gu.qq.com/{_code_to_tencent_symbol(code)}/gp",
+            }
+        )
+
+    if not rows:
+        raise RuntimeError("腾讯备用行情接口未返回有效数据")
+    logger.info("已通过腾讯财经备用接口获取 %d 只核心成分股实时行情", len(rows))
+    return "AI智能体（腾讯实时降级）", pd.DataFrame(rows)
+
+
 def fetch_board_constituents(keywords: List[str]) -> Tuple[str, pd.DataFrame]:
-    """抓取指定概念板块成分股实时行情，返回 (板块名, 标准化DataFrame)。"""
+    """优先抓取东方财富概念板块成分股；若被限流/超时则自动切换腾讯实时行情。"""
     import akshare as ak
 
-    board_name = resolve_concept_board_name(keywords)
-    logger.info("已匹配概念板块: %s", board_name)
+    try:
+        board_name = resolve_concept_board_name(keywords)
+        logger.info("已匹配概念板块: %s", board_name)
 
-    cons_df = ak.stock_board_concept_cons_em(symbol=board_name)
-    if cons_df.empty:
-        raise ValueError(f"概念板块 [{board_name}] 返回成分股为空")
+        cons_df = ak.stock_board_concept_cons_em(symbol=board_name)
+        if cons_df.empty:
+            raise ValueError(f"概念板块 [{board_name}] 返回成分股为空")
 
-    out = pd.DataFrame()
-    out["code"] = cons_df["代码"].astype(str).str.zfill(6)
-    out["name"] = cons_df["名称"].astype(str)
-    out["price"] = cons_df.get("最新价", 0).apply(_safe_float)
-    out["pct_chg"] = cons_df.get("涨跌幅", 0).apply(_safe_float)
-    out["turnover"] = cons_df.get("成交额", 0).apply(_safe_float)  # 单位：元
-    out["net_inflow"] = 0.0
-    out["news_count"] = 0
-    out["top_news_title"] = ""
-    out["top_news_url"] = ""
-    return board_name, out
+        out = pd.DataFrame()
+        out["code"] = cons_df["代码"].astype(str).str.zfill(6)
+        out["name"] = cons_df["名称"].astype(str)
+        out["price"] = cons_df.get("最新价", 0).apply(_safe_float)
+        out["pct_chg"] = cons_df.get("涨跌幅", 0).apply(_safe_float)
+        out["turnover"] = cons_df.get("成交额", 0).apply(_safe_float)  # 单位：元
+        out["net_inflow"] = 0.0
+        out["news_count"] = 0
+        out["top_news_title"] = ""
+        out["top_news_url"] = ""
+        return board_name, out
+    except Exception as exc:
+        logger.warning("东方财富板块接口不可用 (%s)，自动切换至腾讯实时行情备用源", exc)
+        return fetch_tencent_fallback_constituents()
 
 
 def merge_fund_flow(df: pd.DataFrame) -> pd.DataFrame:
@@ -115,7 +197,6 @@ def fetch_stock_news_for_candidates(
     today_str = now_cst().strftime("%Y-%m-%d")
     df = df.copy()
 
-    # 先按成交额 + 涨跌幅 + 资金净流入做一次粗排，仅抓前 N 只股票的新闻
     prelim_indices = (
         df.assign(
             _prelim=df["turnover"].rank(pct=True) * 0.45
@@ -142,7 +223,6 @@ def fetch_stock_news_for_candidates(
             if time_col:
                 news_df["_is_today"] = news_df[time_col].astype(str).str.startswith(today_str)
                 today_news = news_df[news_df["_is_today"]]
-                # 若上午11点前当日新闻较少，保留最近1条作为关键新闻链接展示
                 selected_for_link = today_news if not today_news.empty else news_df.head(1)
                 df.at[idx, "news_count"] = int(len(today_news))
             else:
